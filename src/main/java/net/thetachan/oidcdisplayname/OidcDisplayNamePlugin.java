@@ -3,6 +3,10 @@ package net.thetachan.oidcdisplayname;
 import io.papermc.paper.chat.ChatRenderer;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.TextComponent;
+import net.kyori.adventure.text.TranslatableComponent;
+import net.kyori.adventure.text.TranslationArgument;
+import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
@@ -42,6 +46,8 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
@@ -401,9 +407,70 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         removeFromHideTeam(event.getPlayer());
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onDeath(PlayerDeathEvent event) {
         removeNametagEntity(event.getEntity().getUniqueId());
+        Component deathMessage = event.deathMessage();
+        if (deathMessage != null) {
+            event.deathMessage(rewriteComponent(deathMessage, null));
+        }
+    }
+
+    private Component rewriteComponent(Component component, UUID entityIdContext) {
+        UUID nextContext = entityIdContext;
+        HoverEvent<?> hover = component.hoverEvent();
+        if (hover != null && hover.action() == HoverEvent.Action.SHOW_ENTITY) {
+            HoverEvent.ShowEntity show = (HoverEvent.ShowEntity) hover.value();
+            String oidcName = cachedNames.get(show.id());
+            if (oidcName != null) {
+                nextContext = show.id();
+                component = component.hoverEvent(HoverEvent.showEntity(show.name(Component.text(oidcName))));
+            }
+        }
+
+        if (component instanceof TextComponent tc && nextContext != null) {
+            String oidcName = cachedNames.get(nextContext);
+            Player target = Bukkit.getPlayer(nextContext);
+            if (oidcName != null && target != null && tc.content().equals(target.getName())) {
+                component = tc.content(oidcName);
+            }
+        } else if (component instanceof TranslatableComponent tc) {
+            List<TranslationArgument> args = tc.arguments();
+            List<TranslationArgument> newArgs = new ArrayList<>(args.size());
+            boolean changed = false;
+            for (TranslationArgument arg : args) {
+                if (arg.value() instanceof Component c) {
+                    Component rewritten = rewriteComponent(c, nextContext);
+                    if (rewritten != c) {
+                        changed = true;
+                    }
+                    newArgs.add(TranslationArgument.component(rewritten));
+                } else {
+                    newArgs.add(arg);
+                }
+            }
+            if (changed) {
+                component = tc.arguments(newArgs);
+            }
+        }
+
+        List<Component> children = component.children();
+        if (!children.isEmpty()) {
+            List<Component> newChildren = new ArrayList<>(children.size());
+            boolean changed = false;
+            for (Component child : children) {
+                Component rewritten = rewriteComponent(child, nextContext);
+                if (rewritten != child) {
+                    changed = true;
+                }
+                newChildren.add(rewritten);
+            }
+            if (changed) {
+                component = component.children(newChildren);
+            }
+        }
+
+        return component;
     }
 
     @EventHandler
