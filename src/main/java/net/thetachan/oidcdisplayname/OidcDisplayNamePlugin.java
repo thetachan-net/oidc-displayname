@@ -1,5 +1,7 @@
 package net.thetachan.oidcdisplayname;
 
+import io.papermc.paper.chat.ChatRenderer;
+import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
@@ -303,14 +305,21 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     }
 
     private void verifyNametags() {
-        if (!nametagEnabled) {
-            return;
-        }
         for (Map.Entry<UUID, String> entry : cachedNames.entrySet()) {
             Player player = Bukkit.getPlayer(entry.getKey());
             if (player == null || !player.isOnline()) {
                 removeNametagEntity(entry.getKey());
                 cachedNames.remove(entry.getKey());
+                continue;
+            }
+            Component nameComponent = Component.text(entry.getValue());
+            if (!nameComponent.equals(player.displayName())) {
+                player.displayName(nameComponent);
+            }
+            if (!nameComponent.equals(player.playerListName())) {
+                player.playerListName(nameComponent);
+            }
+            if (!nametagEnabled) {
                 continue;
             }
             if (shouldHideNametag(player)) {
@@ -323,6 +332,18 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
                 respawnNametag(player, entry.getValue());
             }
         }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onChat(AsyncChatEvent event) {
+        String oidcName = cachedNames.get(event.getPlayer().getUniqueId());
+        if (oidcName == null) {
+            return;
+        }
+        Component nameComponent = Component.text(oidcName);
+        ChatRenderer existing = event.renderer();
+        event.renderer((source, sourceDisplayName, message, viewer) ->
+                existing.render(source, nameComponent, message, viewer));
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
