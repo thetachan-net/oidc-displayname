@@ -3,17 +3,21 @@ plugins {
 }
 
 group = "net.thetachan"
-version = "1.0.4"
+version = "1.1.0"
 
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
     maven("https://repo.bluecolored.de/releases")
+    maven("https://repo.codemc.io/repository/maven-releases/")
 }
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.3.build.278-stable")
     compileOnly("de.bluecolored:bluemap-api:2.8.4")
+    compileOnly("com.github.retrooper:packetevents-spigot:2.15.1") {
+        exclude(group = "net.kyori")
+    }
 }
 
 java {

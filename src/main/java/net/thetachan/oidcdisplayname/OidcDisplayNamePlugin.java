@@ -1,12 +1,9 @@
 package net.thetachan.oidcdisplayname;
 
+import com.destroystokyo.paper.event.server.PaperServerListPingEvent;
 import io.papermc.paper.chat.ChatRenderer;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.TextComponent;
-import net.kyori.adventure.text.TranslatableComponent;
-import net.kyori.adventure.text.TranslationArgument;
-import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
@@ -25,6 +22,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityPotionEffectEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
+import org.bukkit.event.player.PlayerAdvancementDoneEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -46,7 +44,6 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -60,7 +57,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     private static final long HEALTHCHECK_INTERVAL_TICKS = 100L;
 
     private final Map<UUID, String> preLoginNames = new ConcurrentHashMap<>();
-    private final Map<UUID, String> cachedNames = new ConcurrentHashMap<>();
+    private final NameRewriter rewriter = new NameRewriter();
     private final Map<UUID, UUID> nametagEntities = new ConcurrentHashMap<>();
 
     private String dbUrl;
@@ -78,6 +75,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
 
     private BukkitTask healthcheckTask;
     private BlueMapHook blueMapHook;
+    private PacketEventsHook packetEventsHook;
 
     @Override
     public void onEnable() {
@@ -109,13 +107,23 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
 
         if (getServer().getPluginManager().getPlugin("BlueMap") != null) {
-            blueMapHook = new BlueMapHook(cachedNames, getLogger());
+            blueMapHook = new BlueMapHook(rewriter.oidcNamesView(), getLogger());
             blueMapHook.register();
+        }
+
+        if (getServer().getPluginManager().getPlugin("packetevents") != null) {
+            packetEventsHook = new PacketEventsHook(rewriter, getLogger());
+            packetEventsHook.register();
         }
     }
 
     @Override
     public void onDisable() {
+        if (packetEventsHook != null) {
+            packetEventsHook.unregister();
+            packetEventsHook = null;
+        }
+
         if (blueMapHook != null) {
             blueMapHook.unregister();
             blueMapHook = null;
@@ -126,7 +134,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
             healthcheckTask = null;
         }
 
-        for (UUID playerId : cachedNames.keySet()) {
+        for (UUID playerId : rewriter.oidcNamesView().keySet()) {
             Player player = Bukkit.getPlayer(playerId);
             if (player != null) {
                 removeFromHideTeam(player);
@@ -138,7 +146,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
 
         preLoginNames.clear();
-        cachedNames.clear();
+        rewriter.clear();
         nametagEntities.clear();
     }
 
@@ -229,12 +237,12 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
                     return;
                 }
                 if (oidcName == null) {
-                    cachedNames.remove(playerId);
+                    rewriter.remove(playerId);
                     removeNametagEntity(playerId);
                     removeFromHideTeam(online);
                     return;
                 }
-                cachedNames.put(playerId, oidcName);
+                rewriter.put(playerId, online.getName(), oidcName);
                 applyToPlayer(online, oidcName);
             }, syncDelayTicks);
         });
@@ -326,11 +334,11 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     }
 
     private void verifyNametags() {
-        for (Map.Entry<UUID, String> entry : cachedNames.entrySet()) {
+        for (Map.Entry<UUID, String> entry : rewriter.oidcNamesView().entrySet()) {
             Player player = Bukkit.getPlayer(entry.getKey());
             if (player == null || !player.isOnline()) {
                 removeNametagEntity(entry.getKey());
-                cachedNames.remove(entry.getKey());
+                rewriter.remove(entry.getKey());
                 continue;
             }
             Component nameComponent = Component.text(entry.getValue());
@@ -357,7 +365,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onChat(AsyncChatEvent event) {
-        String oidcName = cachedNames.get(event.getPlayer().getUniqueId());
+        String oidcName = rewriter.getOidcName(event.getPlayer().getUniqueId());
         if (oidcName == null) {
             return;
         }
@@ -390,7 +398,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         if (oidcName == null) {
             return;
         }
-        cachedNames.put(playerId, oidcName);
+        rewriter.put(playerId, player.getName(), oidcName);
         Component nameComponent = Component.text(oidcName);
         if (event.joinMessage() != null) {
             event.joinMessage(Component.translatable("multiplayer.player.joined", nameComponent)
@@ -399,7 +407,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         player.displayName(nameComponent);
         player.playerListName(nameComponent);
         getServer().getScheduler().runTaskLater(this, () -> {
-            if (player.isOnline() && oidcName.equals(cachedNames.get(playerId))) {
+            if (player.isOnline() && oidcName.equals(rewriter.getOidcName(playerId))) {
                 applyToPlayer(player, oidcName);
             }
         }, 2L);
@@ -409,7 +417,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     public void onQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
         preLoginNames.remove(playerId);
-        String oidcName = cachedNames.remove(playerId);
+        String oidcName = rewriter.remove(playerId);
         if (oidcName != null && event.quitMessage() != null) {
             event.quitMessage(Component.translatable("multiplayer.player.left", Component.text(oidcName))
                     .color(NamedTextColor.YELLOW));
@@ -423,71 +431,34 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         removeNametagEntity(event.getEntity().getUniqueId());
         Component deathMessage = event.deathMessage();
         if (deathMessage != null) {
-            event.deathMessage(rewriteComponent(deathMessage, null));
+            event.deathMessage(rewriter.rewrite(deathMessage, event.getEntity().getUniqueId(), true));
         }
     }
 
-    private Component rewriteComponent(Component component, UUID entityIdContext) {
-        UUID nextContext = entityIdContext;
-        HoverEvent<?> hover = component.hoverEvent();
-        if (hover != null && hover.action() == HoverEvent.Action.SHOW_ENTITY) {
-            HoverEvent.ShowEntity show = (HoverEvent.ShowEntity) hover.value();
-            String oidcName = cachedNames.get(show.id());
-            if (oidcName != null) {
-                nextContext = show.id();
-                component = component.hoverEvent(HoverEvent.showEntity(show.name(Component.text(oidcName))));
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onAdvancementDone(PlayerAdvancementDoneEvent event) {
+        Component message = event.message();
+        if (message != null) {
+            event.message(rewriter.rewrite(message, event.getPlayer().getUniqueId(), true));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onServerListPing(PaperServerListPingEvent event) {
+        List<PaperServerListPingEvent.ListedPlayerInfo> listed = event.getListedPlayers();
+        for (int i = 0; i < listed.size(); i++) {
+            PaperServerListPingEvent.ListedPlayerInfo info = listed.get(i);
+            String oidcName = rewriter.getOidcName(info.id());
+            if (oidcName != null && !oidcName.equals(info.name())) {
+                listed.set(i, new PaperServerListPingEvent.ListedPlayerInfo(oidcName, info.id()));
             }
         }
-
-        if (component instanceof TextComponent tc && nextContext != null) {
-            String oidcName = cachedNames.get(nextContext);
-            Player target = Bukkit.getPlayer(nextContext);
-            if (oidcName != null && target != null && tc.content().equals(target.getName())) {
-                component = tc.content(oidcName);
-            }
-        } else if (component instanceof TranslatableComponent tc) {
-            List<TranslationArgument> args = tc.arguments();
-            List<TranslationArgument> newArgs = new ArrayList<>(args.size());
-            boolean changed = false;
-            for (TranslationArgument arg : args) {
-                if (arg.value() instanceof Component c) {
-                    Component rewritten = rewriteComponent(c, nextContext);
-                    if (rewritten != c) {
-                        changed = true;
-                    }
-                    newArgs.add(TranslationArgument.component(rewritten));
-                } else {
-                    newArgs.add(arg);
-                }
-            }
-            if (changed) {
-                component = tc.arguments(newArgs);
-            }
-        }
-
-        List<Component> children = component.children();
-        if (!children.isEmpty()) {
-            List<Component> newChildren = new ArrayList<>(children.size());
-            boolean changed = false;
-            for (Component child : children) {
-                Component rewritten = rewriteComponent(child, nextContext);
-                if (rewritten != child) {
-                    changed = true;
-                }
-                newChildren.add(rewritten);
-            }
-            if (changed) {
-                component = component.children(newChildren);
-            }
-        }
-
-        return component;
     }
 
     @EventHandler
     public void onRespawn(PlayerRespawnEvent event) {
         Player player = event.getPlayer();
-        String oidcName = cachedNames.get(player.getUniqueId());
+        String oidcName = rewriter.getOidcName(player.getUniqueId());
         if (oidcName == null) {
             return;
         }
@@ -501,7 +472,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     @EventHandler
     public void onChangedWorld(PlayerChangedWorldEvent event) {
         Player player = event.getPlayer();
-        String oidcName = cachedNames.get(player.getUniqueId());
+        String oidcName = rewriter.getOidcName(player.getUniqueId());
         if (oidcName != null) {
             respawnNametag(player, oidcName);
         }
@@ -510,7 +481,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onTeleport(PlayerTeleportEvent event) {
         Player player = event.getPlayer();
-        String oidcName = cachedNames.get(player.getUniqueId());
+        String oidcName = rewriter.getOidcName(player.getUniqueId());
         if (oidcName == null) {
             return;
         }
@@ -544,7 +515,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onGameModeChange(PlayerGameModeChangeEvent event) {
         Player player = event.getPlayer();
-        String oidcName = cachedNames.get(player.getUniqueId());
+        String oidcName = rewriter.getOidcName(player.getUniqueId());
         if (oidcName == null) {
             return;
         }
@@ -563,7 +534,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         if (event.getModifiedType() != PotionEffectType.INVISIBILITY) {
             return;
         }
-        String oidcName = cachedNames.get(player.getUniqueId());
+        String oidcName = rewriter.getOidcName(player.getUniqueId());
         if (oidcName == null) {
             return;
         }
