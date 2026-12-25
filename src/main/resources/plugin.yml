@@ -13,6 +13,10 @@ commands:
     description: Reload OidcDisplayName configuration and refresh online players.
     usage: /oidcdisplayname reload
     permission: oidcdisplayname.admin
+  mcid:
+    description: List online players' display names and real Minecraft IDs.
+    usage: /mcid [query]
+    permission: oidcdisplayname.admin
 permissions:
   oidcdisplayname.admin:
     description: Allows reloading OidcDisplayName.

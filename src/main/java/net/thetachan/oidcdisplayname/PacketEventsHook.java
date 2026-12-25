@@ -65,6 +65,12 @@ final class PacketEventsHook {
         if (event.getPacketType() == PacketType.Play.Server.SYSTEM_CHAT_MESSAGE) {
             WrapperPlayServerSystemChatMessage wrapper = new WrapperPlayServerSystemChatMessage(event);
             Component original = wrapper.getMessage();
+            Component stripped = rewriter.stripRawMarker(original);
+            if (stripped != null) {
+                wrapper.setMessage(stripped);
+                event.markForReEncode(true);
+                return;
+            }
             Component rewritten = rewriter.rewrite(original, null, true);
             if (rewritten != original) {
                 wrapper.setMessage(rewritten);

@@ -4,6 +4,8 @@ import com.destroystokyo.paper.event.server.PaperServerListPingEvent;
 import io.papermc.paper.chat.ChatRenderer;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
@@ -11,6 +13,8 @@ import org.bukkit.GameMode;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.PluginCommand;
+import org.bukkit.command.TabCompleter;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.Entity;
@@ -44,14 +48,19 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
-public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener, CommandExecutor {
+public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
 
     private static final Pattern SAFE_IDENTIFIER = Pattern.compile("[A-Za-z0-9_]+");
     private static final long HEALTHCHECK_INTERVAL_TICKS = 100L;
@@ -91,8 +100,14 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
 
         getServer().getPluginManager().registerEvents(this, this);
-        if (getCommand("oidcdisplayname") != null) {
-            getCommand("oidcdisplayname").setExecutor(this);
+        PluginCommand reloadCmd = getCommand("oidcdisplayname");
+        if (reloadCmd != null) {
+            reloadCmd.setExecutor(this);
+        }
+        PluginCommand mcidCmd = getCommand("mcid");
+        if (mcidCmd != null) {
+            mcidCmd.setExecutor(this);
+            mcidCmd.setTabCompleter(this);
         }
 
         healthcheckTask = getServer().getScheduler().runTaskTimer(
@@ -547,6 +562,9 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (command.getName().equalsIgnoreCase("mcid")) {
+            return handleMcidCommand(sender, args);
+        }
         if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
             loadPluginConfig();
             for (UUID playerId : nametagEntities.keySet()) {
@@ -560,5 +578,81 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
         sender.sendMessage(Component.text("Usage: /" + label + " reload"));
         return true;
+    }
+
+    private boolean handleMcidCommand(CommandSender sender, String[] args) {
+        String query = args.length > 0 ? String.join(" ", args).trim().toLowerCase(Locale.ROOT) : "";
+        boolean useRawMarker = sender instanceof Player && packetEventsHook != null;
+
+        List<Player> players = new ArrayList<>(Bukkit.getOnlinePlayers());
+        players.sort(Comparator.comparing(p -> {
+            String oidc = rewriter.getOidcName(p.getUniqueId());
+            return (oidc != null ? oidc : p.getName()).toLowerCase(Locale.ROOT);
+        }));
+
+        List<Player> matched = new ArrayList<>();
+        for (Player player : players) {
+            String mcName = player.getName();
+            String oidcName = rewriter.getOidcName(player.getUniqueId());
+            if (query.isEmpty()
+                    || mcName.toLowerCase(Locale.ROOT).contains(query)
+                    || (oidcName != null && oidcName.toLowerCase(Locale.ROOT).contains(query))) {
+                matched.add(player);
+            }
+        }
+
+        if (matched.isEmpty()) {
+            String msg = query.isEmpty()
+                    ? "オンラインのプレイヤーはいません。"
+                    : "一致するオンラインプレイヤーが見つかりませんでした: " + String.join(" ", args);
+            sender.sendMessage(Component.text(msg, NamedTextColor.YELLOW));
+            return true;
+        }
+
+        sender.sendMessage(rawSystemText(useRawMarker)
+                .append(Component.text("=== オンラインプレイヤー (" + matched.size() + ") ===", NamedTextColor.GOLD)));
+        for (Player player : matched) {
+            String mcName = player.getName();
+            String oidcName = rewriter.getOidcName(player.getUniqueId());
+            String tpCmd = "/tp " + mcName;
+
+            Component line = rawSystemText(useRawMarker);
+            if (oidcName != null) {
+                line = line
+                        .append(Component.text(oidcName, NamedTextColor.WHITE))
+                        .append(Component.text(" -> ", NamedTextColor.GRAY));
+            }
+            line = line.append(Component.text(mcName, NamedTextColor.AQUA)
+                    .clickEvent(ClickEvent.suggestCommand(tpCmd))
+                    .hoverEvent(HoverEvent.showText(Component.text("クリックで " + tpCmd + " を入力"))));
+            if (oidcName == null) {
+                line = line.append(Component.text(" (未紐付け)", NamedTextColor.DARK_GRAY));
+            }
+            sender.sendMessage(line);
+        }
+        return true;
+    }
+
+    private Component rawSystemText(boolean useRawMarker) {
+        return Component.text(useRawMarker ? NameRewriter.RAW_MARKER : "");
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (!command.getName().equalsIgnoreCase("mcid") || !sender.hasPermission("oidcdisplayname.admin")) {
+            return List.of();
+        }
+        String prefix = String.join(" ", args).toLowerCase(Locale.ROOT);
+        Set<String> candidates = new LinkedHashSet<>();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            String oidcName = rewriter.getOidcName(player.getUniqueId());
+            if (oidcName != null && oidcName.toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                candidates.add(oidcName);
+            }
+            if (player.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                candidates.add(player.getName());
+            }
+        }
+        return new ArrayList<>(candidates);
     }
 }

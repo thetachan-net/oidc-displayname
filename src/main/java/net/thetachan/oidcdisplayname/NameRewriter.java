@@ -22,6 +22,8 @@ import java.util.regex.Pattern;
  */
 final class NameRewriter {
 
+    static final String RAW_MARKER = "\u200B\u2063\u200B";
+
     private final Map<UUID, String> oidcByUuid = new ConcurrentHashMap<>();
     private final Map<UUID, String> mcByUuid = new ConcurrentHashMap<>();
     private volatile TokenSnapshot snapshot = TokenSnapshot.EMPTY;
@@ -110,6 +112,13 @@ final class NameRewriter {
         } while (matcher.find());
         matcher.appendTail(sb);
         return sb.toString();
+    }
+
+    Component stripRawMarker(Component component) {
+        if (component instanceof TextComponent tc && tc.content().startsWith(RAW_MARKER)) {
+            return tc.content(tc.content().substring(RAW_MARKER.length()));
+        }
+        return null;
     }
 
     Component rewrite(Component component, UUID entityIdContext, boolean replaceTokens) {
