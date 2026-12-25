@@ -2,6 +2,8 @@ name: OidcDisplayName
 version: ${version}
 main: net.thetachan.oidcdisplayname.OidcDisplayNamePlugin
 api-version: '26.3'
+softdepend:
+  - BlueMap
 description: Displays players' OIDC name from oidc-auth MariaDB table in chat, tab list, and overhead nametag.
 libraries:
   - org.mariadb.jdbc:mariadb-java-client:3.5.11

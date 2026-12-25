@@ -77,6 +77,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     private String nametagTeamName;
 
     private BukkitTask healthcheckTask;
+    private BlueMapHook blueMapHook;
 
     @Override
     public void onEnable() {
@@ -106,10 +107,20 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         for (Player player : Bukkit.getOnlinePlayers()) {
             refreshPlayerAsync(player, 1L);
         }
+
+        if (getServer().getPluginManager().getPlugin("BlueMap") != null) {
+            blueMapHook = new BlueMapHook(cachedNames, getLogger());
+            blueMapHook.register();
+        }
     }
 
     @Override
     public void onDisable() {
+        if (blueMapHook != null) {
+            blueMapHook.unregister();
+            blueMapHook = null;
+        }
+
         if (healthcheckTask != null) {
             healthcheckTask.cancel();
             healthcheckTask = null;

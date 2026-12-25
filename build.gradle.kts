@@ -3,15 +3,17 @@ plugins {
 }
 
 group = "net.thetachan"
-version = "1.0.3"
+version = "1.0.4"
 
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
+    maven("https://repo.bluecolored.de/releases")
 }
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.3.build.278-stable")
+    compileOnly("de.bluecolored:bluemap-api:2.8.4")
 }
 
 java {
