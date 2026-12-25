@@ -7,6 +7,7 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
 import org.bukkit.GameMode;
@@ -65,14 +66,18 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     private static final Pattern SAFE_IDENTIFIER = Pattern.compile("[A-Za-z0-9_]+");
     private static final long HEALTHCHECK_INTERVAL_TICKS = 100L;
 
-    private final Map<UUID, String> preLoginNames = new ConcurrentHashMap<>();
+    private record BureauStyle(String group, String prefix, TextColor color) {}
+    private record LookupResult(String oidcName, List<String> groups) {}
+
+    private final Map<UUID, LookupResult> preLoginProfiles = new ConcurrentHashMap<>();
     private final NameRewriter rewriter = new NameRewriter();
     private final Map<UUID, UUID> nametagEntities = new ConcurrentHashMap<>();
 
     private String dbUrl;
     private String dbUser;
     private String dbPassword;
-    private String tableName;
+    private String usersTable;
+    private String groupsTable;
 
     private boolean nametagEnabled;
     private float nametagYOffset;
@@ -81,6 +86,8 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     private boolean nametagShadowed;
     private byte nametagSneakOpacity;
     private String nametagTeamName;
+
+    private volatile List<BureauStyle> bureaus = List.of();
 
     private BukkitTask healthcheckTask;
     private BlueMapHook blueMapHook;
@@ -122,7 +129,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
 
         if (getServer().getPluginManager().getPlugin("BlueMap") != null) {
-            blueMapHook = new BlueMapHook(rewriter.oidcNamesView(), getLogger());
+            blueMapHook = new BlueMapHook(rewriter.rawTextView(), getLogger());
             blueMapHook.register();
         }
 
@@ -149,7 +156,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
             healthcheckTask = null;
         }
 
-        for (UUID playerId : rewriter.oidcNamesView().keySet()) {
+        for (UUID playerId : rewriter.rawTextView().keySet()) {
             Player player = Bukkit.getPlayer(playerId);
             if (player != null) {
                 removeFromHideTeam(player);
@@ -160,7 +167,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
             removeNametagEntity(playerId);
         }
 
-        preLoginNames.clear();
+        preLoginProfiles.clear();
         rewriter.clear();
         nametagEntities.clear();
     }
@@ -181,7 +188,8 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
             prefix = "oidcauth";
         }
         this.dbUrl = "jdbc:mariadb://" + host + ":" + port + "/" + db;
-        this.tableName = prefix + "_oidcUsers";
+        this.usersTable = prefix + "_oidcUsers";
+        this.groupsTable = prefix + "_oidcGroups";
 
         this.nametagEnabled = cfg.getBoolean("nametag.enabled", true);
         this.nametagYOffset = (float) cfg.getDouble("nametag.y-offset", 0.25);
@@ -195,9 +203,35 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
             this.nametagTeamName = "oidc_hide_tag";
         }
 
+        List<BureauStyle> loadedBureaus = new ArrayList<>();
+        for (Map<?, ?> item : cfg.getMapList("bureaus")) {
+            Object g = item.get("group");
+            if (g == null || g.toString().isBlank()) {
+                continue;
+            }
+            String group = g.toString().trim();
+            Object p = item.get("prefix");
+            String tag = p != null ? p.toString() : ("[" + group + "] ");
+            Object c = item.get("color");
+            TextColor color = c != null ? parseTextColor(c.toString()) : null;
+            loadedBureaus.add(new BureauStyle(group, tag, color));
+        }
+        this.bureaus = List.copyOf(loadedBureaus);
+
         if (this.dbPassword.isBlank()) {
             getLogger().warning("database.password is empty; OIDC display name lookups are disabled until configured.");
         }
+    }
+
+    private TextColor parseTextColor(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("#")) {
+            return TextColor.fromHexString(trimmed);
+        }
+        return NamedTextColor.NAMES.value(trimmed.toLowerCase(Locale.ROOT));
     }
 
     private int parseArgb(String raw) {
@@ -213,7 +247,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
     }
 
-    private String fetchOidcUsername(String mcUsername) {
+    private LookupResult fetchOidcProfile(String mcUsername) {
         if (dbPassword.isBlank()) {
             return null;
         }
@@ -224,14 +258,31 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         props.setProperty("connectTimeout", "5000");
         props.setProperty("socketTimeout", "5000");
 
-        String sql = "SELECT oidc_username FROM " + tableName + " WHERE mcUsername = ?";
-        try (Connection conn = DriverManager.getConnection(dbUrl, props);
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, mcUsername);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    String value = rs.getString("oidc_username");
-                    return (value == null || value.isBlank()) ? null : value;
+        String sqlWithGroups = "SELECT u.oidc_username, g.oidc_groups FROM " + usersTable
+                + " u LEFT JOIN " + groupsTable + " g ON u.mcUsername = g.mcUsername WHERE u.mcUsername = ?";
+        try (Connection conn = DriverManager.getConnection(dbUrl, props)) {
+            try (PreparedStatement ps = conn.prepareStatement(sqlWithGroups)) {
+                ps.setString(1, mcUsername);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        String value = rs.getString("oidc_username");
+                        if (value == null || value.isBlank()) {
+                            return null;
+                        }
+                        return new LookupResult(value, parseGroups(rs.getString("oidc_groups")));
+                    }
+                    return null;
+                }
+            } catch (SQLException joinErr) {
+                String fallbackSql = "SELECT oidc_username FROM " + usersTable + " WHERE mcUsername = ?";
+                try (PreparedStatement ps = conn.prepareStatement(fallbackSql)) {
+                    ps.setString(1, mcUsername);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            String value = rs.getString("oidc_username");
+                            return (value == null || value.isBlank()) ? null : new LookupResult(value, List.of());
+                        }
+                    }
                 }
             }
         } catch (SQLException e) {
@@ -240,33 +291,91 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         return null;
     }
 
+    private static List<String> parseGroups(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        List<String> groups = new ArrayList<>();
+        for (String line : raw.split("\\R")) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty()) {
+                groups.add(trimmed);
+            }
+        }
+        return groups;
+    }
+
+    private BureauStyle matchBureau(List<String> playerGroups) {
+        if (playerGroups == null || playerGroups.isEmpty() || bureaus.isEmpty()) {
+            return null;
+        }
+        for (BureauStyle bureau : bureaus) {
+            String target = normalizeGroup(bureau.group());
+            for (String raw : playerGroups) {
+                String norm = normalizeGroup(raw);
+                int slash = norm.lastIndexOf('/');
+                String leaf = slash >= 0 ? norm.substring(slash + 1) : norm;
+                if (norm.equalsIgnoreCase(target) || leaf.equalsIgnoreCase(target)) {
+                    return bureau;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String normalizeGroup(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        while (s.startsWith("/")) {
+            s = s.substring(1);
+        }
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        return s;
+    }
+
+    private void cacheProfile(UUID playerId, String mcName, LookupResult profile) {
+        BureauStyle bureau = matchBureau(profile.groups());
+        if (bureau != null) {
+            String rawText = bureau.prefix() + profile.oidcName();
+            Component formatted = bureau.color() != null
+                    ? Component.text(rawText, bureau.color())
+                    : Component.text(rawText);
+            rewriter.put(playerId, mcName, profile.oidcName(), rawText, formatted);
+        } else {
+            rewriter.put(playerId, mcName, profile.oidcName(), profile.oidcName(), Component.text(profile.oidcName()));
+        }
+    }
+
     private void refreshPlayerAsync(Player player, long syncDelayTicks) {
         UUID playerId = player.getUniqueId();
         String mcUsername = player.getName();
 
         getServer().getScheduler().runTaskAsynchronously(this, () -> {
-            String oidcName = fetchOidcUsername(mcUsername);
+            LookupResult profile = fetchOidcProfile(mcUsername);
             getServer().getScheduler().runTaskLater(this, () -> {
                 Player online = Bukkit.getPlayer(playerId);
                 if (online == null || !online.isOnline()) {
                     return;
                 }
-                if (oidcName == null) {
+                if (profile == null) {
                     rewriter.remove(playerId);
                     removeNametagEntity(playerId);
                     removeFromHideTeam(online);
                     return;
                 }
-                rewriter.put(playerId, online.getName(), oidcName);
-                applyToPlayer(online, oidcName);
+                cacheProfile(playerId, online.getName(), profile);
+                Component formatted = rewriter.getFormatted(playerId);
+                if (formatted != null) {
+                    applyToPlayer(online, formatted);
+                }
             }, syncDelayTicks);
         });
     }
 
-    private void applyToPlayer(Player player, String oidcName) {
-        Component nameComponent = Component.text(oidcName);
-        player.displayName(nameComponent);
-        player.playerListName(nameComponent);
+    private void applyToPlayer(Player player, Component displayComponent) {
+        player.displayName(displayComponent);
+        player.playerListName(displayComponent);
 
         if (!nametagEnabled) {
             removeNametagEntity(player.getUniqueId());
@@ -275,7 +384,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
 
         addToHideTeam(player);
-        respawnNametag(player, oidcName);
+        respawnNametag(player, displayComponent);
     }
 
     private void addToHideTeam(Player player) {
@@ -303,7 +412,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
                 || player.hasPotionEffect(PotionEffectType.INVISIBILITY);
     }
 
-    private void respawnNametag(Player player, String oidcName) {
+    private void respawnNametag(Player player, Component displayComponent) {
         UUID playerId = player.getUniqueId();
         removeNametagEntity(playerId);
 
@@ -312,7 +421,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
 
         TextDisplay display = player.getWorld().spawn(player.getLocation(), TextDisplay.class, td -> {
-            td.text(Component.text(oidcName));
+            td.text(displayComponent);
             td.setBillboard(Display.Billboard.CENTER);
             td.setAlignment(TextDisplay.TextAlignment.CENTER);
             td.setSeeThrough(false);
@@ -349,81 +458,87 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     }
 
     private void verifyNametags() {
-        for (Map.Entry<UUID, String> entry : rewriter.oidcNamesView().entrySet()) {
-            Player player = Bukkit.getPlayer(entry.getKey());
+        for (UUID playerId : new ArrayList<>(rewriter.rawTextView().keySet())) {
+            Player player = Bukkit.getPlayer(playerId);
             if (player == null || !player.isOnline()) {
-                removeNametagEntity(entry.getKey());
-                rewriter.remove(entry.getKey());
+                removeNametagEntity(playerId);
+                rewriter.remove(playerId);
                 continue;
             }
-            Component nameComponent = Component.text(entry.getValue());
-            if (!nameComponent.equals(player.displayName())) {
-                player.displayName(nameComponent);
+            Component displayComponent = rewriter.getFormatted(playerId);
+            if (displayComponent == null) {
+                continue;
             }
-            if (!nameComponent.equals(player.playerListName())) {
-                player.playerListName(nameComponent);
+            if (!displayComponent.equals(player.displayName())) {
+                player.displayName(displayComponent);
+            }
+            if (!displayComponent.equals(player.playerListName())) {
+                player.playerListName(displayComponent);
             }
             if (!nametagEnabled) {
                 continue;
             }
             if (shouldHideNametag(player)) {
-                removeNametagEntity(entry.getKey());
+                removeNametagEntity(playerId);
                 continue;
             }
-            UUID entityId = nametagEntities.get(entry.getKey());
+            UUID entityId = nametagEntities.get(playerId);
             Entity entity = entityId != null ? Bukkit.getEntity(entityId) : null;
             if (entity == null || !entity.isValid() || !player.getPassengers().contains(entity)) {
-                respawnNametag(player, entry.getValue());
+                respawnNametag(player, displayComponent);
             }
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onChat(AsyncChatEvent event) {
-        String oidcName = rewriter.getOidcName(event.getPlayer().getUniqueId());
-        if (oidcName == null) {
+        Component displayComponent = rewriter.getFormatted(event.getPlayer().getUniqueId());
+        if (displayComponent == null) {
             return;
         }
-        Component nameComponent = Component.text(oidcName);
         ChatRenderer existing = event.renderer();
         event.renderer((source, sourceDisplayName, message, viewer) ->
-                existing.render(source, nameComponent, message, viewer));
+                existing.render(source, displayComponent, message, viewer));
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPreLogin(AsyncPlayerPreLoginEvent event) {
         UUID playerId = event.getUniqueId();
         if (event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
-            preLoginNames.remove(playerId);
+            preLoginProfiles.remove(playerId);
             return;
         }
-        String oidcName = fetchOidcUsername(event.getName());
-        if (oidcName == null) {
-            preLoginNames.remove(playerId);
+        LookupResult profile = fetchOidcProfile(event.getName());
+        if (profile == null) {
+            preLoginProfiles.remove(playerId);
             return;
         }
-        preLoginNames.put(playerId, oidcName);
+        preLoginProfiles.put(playerId, profile);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         UUID playerId = player.getUniqueId();
-        String oidcName = preLoginNames.remove(playerId);
-        if (oidcName == null) {
+        LookupResult profile = preLoginProfiles.remove(playerId);
+        if (profile == null) {
             return;
         }
-        rewriter.put(playerId, player.getName(), oidcName);
-        Component nameComponent = Component.text(oidcName);
+        cacheProfile(playerId, player.getName(), profile);
+        Component displayComponent = rewriter.getFormatted(playerId);
+        if (displayComponent == null) {
+            return;
+        }
         if (event.joinMessage() != null) {
-            event.joinMessage(Component.translatable("multiplayer.player.joined", nameComponent)
+            event.joinMessage(Component.translatable("multiplayer.player.joined", displayComponent)
                     .color(NamedTextColor.YELLOW));
         }
-        player.displayName(nameComponent);
-        player.playerListName(nameComponent);
+        player.displayName(displayComponent);
+        player.playerListName(displayComponent);
         getServer().getScheduler().runTaskLater(this, () -> {
-            if (player.isOnline() && oidcName.equals(rewriter.getOidcName(playerId))) {
-                applyToPlayer(player, oidcName);
+            Component current = rewriter.getFormatted(playerId);
+            if (player.isOnline() && current != null) {
+                applyToPlayer(player, current);
             }
         }, 2L);
     }
@@ -431,10 +546,10 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
-        preLoginNames.remove(playerId);
-        String oidcName = rewriter.remove(playerId);
-        if (oidcName != null && event.quitMessage() != null) {
-            event.quitMessage(Component.translatable("multiplayer.player.left", Component.text(oidcName))
+        preLoginProfiles.remove(playerId);
+        NameRewriter.DisplayEntry removed = rewriter.remove(playerId);
+        if (removed != null && event.quitMessage() != null) {
+            event.quitMessage(Component.translatable("multiplayer.player.left", removed.formatted())
                     .color(NamedTextColor.YELLOW));
         }
         removeNametagEntity(playerId);
@@ -463,9 +578,9 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         List<PaperServerListPingEvent.ListedPlayerInfo> listed = event.getListedPlayers();
         for (int i = 0; i < listed.size(); i++) {
             PaperServerListPingEvent.ListedPlayerInfo info = listed.get(i);
-            String oidcName = rewriter.getOidcName(info.id());
-            if (oidcName != null && !oidcName.equals(info.name())) {
-                listed.set(i, new PaperServerListPingEvent.ListedPlayerInfo(oidcName, info.id()));
+            String rawText = rewriter.getRawText(info.id());
+            if (rawText != null && !rawText.equals(info.name())) {
+                listed.set(i, new PaperServerListPingEvent.ListedPlayerInfo(rawText, info.id()));
             }
         }
     }
@@ -473,13 +588,13 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     @EventHandler
     public void onRespawn(PlayerRespawnEvent event) {
         Player player = event.getPlayer();
-        String oidcName = rewriter.getOidcName(player.getUniqueId());
-        if (oidcName == null) {
+        Component displayComponent = rewriter.getFormatted(player.getUniqueId());
+        if (displayComponent == null) {
             return;
         }
         getServer().getScheduler().runTaskLater(this, () -> {
             if (player.isOnline()) {
-                respawnNametag(player, oidcName);
+                respawnNametag(player, displayComponent);
             }
         }, 1L);
     }
@@ -487,17 +602,17 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     @EventHandler
     public void onChangedWorld(PlayerChangedWorldEvent event) {
         Player player = event.getPlayer();
-        String oidcName = rewriter.getOidcName(player.getUniqueId());
-        if (oidcName != null) {
-            respawnNametag(player, oidcName);
+        Component displayComponent = rewriter.getFormatted(player.getUniqueId());
+        if (displayComponent != null) {
+            respawnNametag(player, displayComponent);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onTeleport(PlayerTeleportEvent event) {
         Player player = event.getPlayer();
-        String oidcName = rewriter.getOidcName(player.getUniqueId());
-        if (oidcName == null) {
+        Component displayComponent = rewriter.getFormatted(player.getUniqueId());
+        if (displayComponent == null) {
             return;
         }
         if (event.getTo() != null && event.getFrom().getWorld() != event.getTo().getWorld()) {
@@ -510,7 +625,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
             UUID entityId = nametagEntities.get(player.getUniqueId());
             Entity entity = entityId != null ? Bukkit.getEntity(entityId) : null;
             if (entity == null || !entity.isValid() || !player.getPassengers().contains(entity)) {
-                respawnNametag(player, oidcName);
+                respawnNametag(player, displayComponent);
             }
         }, 1L);
     }
@@ -530,13 +645,13 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onGameModeChange(PlayerGameModeChangeEvent event) {
         Player player = event.getPlayer();
-        String oidcName = rewriter.getOidcName(player.getUniqueId());
-        if (oidcName == null) {
+        Component displayComponent = rewriter.getFormatted(player.getUniqueId());
+        if (displayComponent == null) {
             return;
         }
         getServer().getScheduler().runTaskLater(this, () -> {
             if (player.isOnline()) {
-                respawnNametag(player, oidcName);
+                respawnNametag(player, displayComponent);
             }
         }, 1L);
     }
@@ -549,13 +664,13 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         if (event.getModifiedType() != PotionEffectType.INVISIBILITY) {
             return;
         }
-        String oidcName = rewriter.getOidcName(player.getUniqueId());
-        if (oidcName == null) {
+        Component displayComponent = rewriter.getFormatted(player.getUniqueId());
+        if (displayComponent == null) {
             return;
         }
         getServer().getScheduler().runTaskLater(this, () -> {
             if (player.isOnline()) {
-                respawnNametag(player, oidcName);
+                respawnNametag(player, displayComponent);
             }
         }, 1L);
     }
@@ -586,17 +701,18 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
 
         List<Player> players = new ArrayList<>(Bukkit.getOnlinePlayers());
         players.sort(Comparator.comparing(p -> {
-            String oidc = rewriter.getOidcName(p.getUniqueId());
-            return (oidc != null ? oidc : p.getName()).toLowerCase(Locale.ROOT);
+            String raw = rewriter.getRawText(p.getUniqueId());
+            return (raw != null ? raw : p.getName()).toLowerCase(Locale.ROOT);
         }));
 
         List<Player> matched = new ArrayList<>();
         for (Player player : players) {
             String mcName = player.getName();
-            String oidcName = rewriter.getOidcName(player.getUniqueId());
+            NameRewriter.DisplayEntry entry = rewriter.getEntry(player.getUniqueId());
             if (query.isEmpty()
                     || mcName.toLowerCase(Locale.ROOT).contains(query)
-                    || (oidcName != null && oidcName.toLowerCase(Locale.ROOT).contains(query))) {
+                    || (entry != null && entry.rawText().toLowerCase(Locale.ROOT).contains(query))
+                    || (entry != null && entry.oidcName().toLowerCase(Locale.ROOT).contains(query))) {
                 matched.add(player);
             }
         }
@@ -613,19 +729,19 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
                 .append(Component.text("=== オンラインプレイヤー (" + matched.size() + ") ===", NamedTextColor.GOLD)));
         for (Player player : matched) {
             String mcName = player.getName();
-            String oidcName = rewriter.getOidcName(player.getUniqueId());
+            NameRewriter.DisplayEntry entry = rewriter.getEntry(player.getUniqueId());
             String tpCmd = "/tp " + mcName;
 
             Component line = rawSystemText(useRawMarker);
-            if (oidcName != null) {
+            if (entry != null) {
                 line = line
-                        .append(Component.text(oidcName, NamedTextColor.WHITE))
+                        .append(entry.formatted())
                         .append(Component.text(" -> ", NamedTextColor.GRAY));
             }
             line = line.append(Component.text(mcName, NamedTextColor.AQUA)
                     .clickEvent(ClickEvent.suggestCommand(tpCmd))
                     .hoverEvent(HoverEvent.showText(Component.text("クリックで " + tpCmd + " を入力"))));
-            if (oidcName == null) {
+            if (entry == null) {
                 line = line.append(Component.text(" (未紐付け)", NamedTextColor.DARK_GRAY));
             }
             sender.sendMessage(line);
@@ -645,9 +761,9 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         String prefix = String.join(" ", args).toLowerCase(Locale.ROOT);
         Set<String> candidates = new LinkedHashSet<>();
         for (Player player : Bukkit.getOnlinePlayers()) {
-            String oidcName = rewriter.getOidcName(player.getUniqueId());
-            if (oidcName != null && oidcName.toLowerCase(Locale.ROOT).startsWith(prefix)) {
-                candidates.add(oidcName);
+            NameRewriter.DisplayEntry entry = rewriter.getEntry(player.getUniqueId());
+            if (entry != null && entry.oidcName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                candidates.add(entry.oidcName());
             }
             if (player.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
                 candidates.add(player.getName());

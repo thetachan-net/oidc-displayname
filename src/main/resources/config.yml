@@ -14,3 +14,23 @@ nametag:
   shadowed: false
   sneak-opacity: 90
   team-name: "oidc_hide_tag"
+
+bureaus:
+  - group: "渉内局"
+    prefix: "[渉内局] "
+    color: "#FF5555"
+  - group: "渉外局"
+    prefix: "[渉外局] "
+    color: "#FF55FF"
+  - group: "企画局"
+    prefix: "[企画局] "
+    color: "#FFFF55"
+  - group: "編集局"
+    prefix: "[編集局] "
+    color: "#55FF55"
+  - group: "広報局"
+    prefix: "[広報局] "
+    color: "#FFAA00"
+  - group: "ネットワーク局"
+    prefix: "[ネットワーク局] "
+    color: "#55FFFF"

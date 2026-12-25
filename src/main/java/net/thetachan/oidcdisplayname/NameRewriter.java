@@ -5,6 +5,7 @@ import net.kyori.adventure.text.TextComponent;
 import net.kyori.adventure.text.TranslatableComponent;
 import net.kyori.adventure.text.TranslationArgument;
 import net.kyori.adventure.text.event.HoverEvent;
+import net.kyori.adventure.text.format.Style;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -17,40 +18,51 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Thread-safe display name cache and Adventure Component rewriter.
+ * Thread-safe display name cache (with optional bureau prefix & color)
+ * and Adventure Component rewriter.
  * Safe to invoke from both the server main thread and Netty IO threads.
  */
 final class NameRewriter {
 
     static final String RAW_MARKER = "\u200B\u2063\u200B";
 
-    private final Map<UUID, String> oidcByUuid = new ConcurrentHashMap<>();
-    private final Map<UUID, String> mcByUuid = new ConcurrentHashMap<>();
+    record DisplayEntry(String mcName, String oidcName, String rawText, Component formatted) {}
+
+    private final Map<UUID, DisplayEntry> entriesByUuid = new ConcurrentHashMap<>();
+    private final Map<UUID, String> rawTextByUuid = new ConcurrentHashMap<>();
     private volatile TokenSnapshot snapshot = TokenSnapshot.EMPTY;
 
-    private record TokenSnapshot(Pattern pattern, Map<String, String> replacements) {
+    private record TokenSnapshot(Pattern pattern, Map<String, DisplayEntry> replacements) {
         static final TokenSnapshot EMPTY = new TokenSnapshot(null, Map.of());
     }
 
-    Map<UUID, String> oidcNamesView() {
-        return oidcByUuid;
+    Map<UUID, String> rawTextView() {
+        return rawTextByUuid;
     }
 
-    String getOidcName(UUID uuid) {
-        return oidcByUuid.get(uuid);
+    DisplayEntry getEntry(UUID uuid) {
+        return entriesByUuid.get(uuid);
     }
 
-    synchronized void put(UUID uuid, String mcName, String oidcName) {
-        oidcByUuid.put(uuid, oidcName);
-        if (mcName != null && !mcName.isBlank()) {
-            mcByUuid.put(uuid, mcName);
-        }
+    String getRawText(UUID uuid) {
+        return rawTextByUuid.get(uuid);
+    }
+
+    Component getFormatted(UUID uuid) {
+        DisplayEntry entry = entriesByUuid.get(uuid);
+        return entry != null ? entry.formatted() : null;
+    }
+
+    synchronized void put(UUID uuid, String mcName, String oidcName, String rawText, Component formatted) {
+        DisplayEntry entry = new DisplayEntry(mcName, oidcName, rawText, formatted);
+        entriesByUuid.put(uuid, entry);
+        rawTextByUuid.put(uuid, rawText);
         rebuildSnapshot();
     }
 
-    synchronized String remove(UUID uuid) {
-        mcByUuid.remove(uuid);
-        String removed = oidcByUuid.remove(uuid);
+    synchronized DisplayEntry remove(UUID uuid) {
+        rawTextByUuid.remove(uuid);
+        DisplayEntry removed = entriesByUuid.remove(uuid);
         if (removed != null) {
             rebuildSnapshot();
         }
@@ -58,22 +70,24 @@ final class NameRewriter {
     }
 
     synchronized void clear() {
-        oidcByUuid.clear();
-        mcByUuid.clear();
+        entriesByUuid.clear();
+        rawTextByUuid.clear();
         snapshot = TokenSnapshot.EMPTY;
     }
 
     private void rebuildSnapshot() {
-        Map<String, String> map = new HashMap<>();
+        Map<String, DisplayEntry> map = new HashMap<>();
         List<String> keys = new ArrayList<>();
-        for (Map.Entry<UUID, String> entry : oidcByUuid.entrySet()) {
-            String mcName = mcByUuid.get(entry.getKey());
-            String oidcName = entry.getValue();
-            if (mcName == null || mcName.length() < 3 || oidcName == null || oidcName.equals(mcName)) {
+        for (DisplayEntry entry : entriesByUuid.values()) {
+            String mcName = entry.mcName();
+            if (mcName == null || mcName.length() < 3) {
+                continue;
+            }
+            if (entry.rawText().equals(mcName) && entry.formatted().color() == null) {
                 continue;
             }
             if (!map.containsKey(mcName)) {
-                map.put(mcName, oidcName);
+                map.put(mcName, entry);
                 keys.add(mcName);
             }
         }
@@ -93,27 +107,6 @@ final class NameRewriter {
         snapshot = new TokenSnapshot(Pattern.compile(regex.toString()), Map.copyOf(map));
     }
 
-    String replaceTokens(String text) {
-        if (text == null || text.isEmpty()) {
-            return text;
-        }
-        TokenSnapshot snap = this.snapshot;
-        if (snap.pattern == null) {
-            return text;
-        }
-        Matcher matcher = snap.pattern.matcher(text);
-        if (!matcher.find()) {
-            return text;
-        }
-        StringBuilder sb = new StringBuilder(text.length());
-        do {
-            String replacement = snap.replacements.get(matcher.group(1));
-            matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement != null ? replacement : matcher.group(1)));
-        } while (matcher.find());
-        matcher.appendTail(sb);
-        return sb.toString();
-    }
-
     Component stripRawMarker(Component component) {
         if (component instanceof TextComponent tc && tc.content().startsWith(RAW_MARKER)) {
             return tc.content(tc.content().substring(RAW_MARKER.length()));
@@ -121,8 +114,44 @@ final class NameRewriter {
         return null;
     }
 
+    private Component mergeFormatted(DisplayEntry entry, Style outerStyle) {
+        return entry.formatted().style(entry.formatted().style().merge(
+                outerStyle,
+                Style.Merge.Strategy.IF_ABSENT_ON_TARGET
+        ));
+    }
+
+    private List<Component> splitTextTokens(String text, Style outerStyle) {
+        TokenSnapshot snap = this.snapshot;
+        if (text == null || text.isEmpty() || snap.pattern == null) {
+            return null;
+        }
+        Matcher matcher = snap.pattern.matcher(text);
+        if (!matcher.find()) {
+            return null;
+        }
+        List<Component> parts = new ArrayList<>();
+        int lastEnd = 0;
+        do {
+            if (matcher.start() > lastEnd) {
+                parts.add(Component.text(text.substring(lastEnd, matcher.start()), outerStyle));
+            }
+            DisplayEntry entry = snap.replacements.get(matcher.group(1));
+            if (entry != null) {
+                parts.add(mergeFormatted(entry, outerStyle));
+            } else {
+                parts.add(Component.text(matcher.group(1), outerStyle));
+            }
+            lastEnd = matcher.end();
+        } while (matcher.find());
+        if (lastEnd < text.length()) {
+            parts.add(Component.text(text.substring(lastEnd), outerStyle));
+        }
+        return parts;
+    }
+
     Component rewrite(Component component, UUID entityIdContext, boolean replaceTokens) {
-        if (component == null || oidcByUuid.isEmpty()) {
+        if (component == null || entriesByUuid.isEmpty()) {
             return component;
         }
 
@@ -130,50 +159,80 @@ final class NameRewriter {
         HoverEvent<?> hover = component.hoverEvent();
         if (hover != null && hover.action() == HoverEvent.Action.SHOW_ENTITY) {
             HoverEvent.ShowEntity show = (HoverEvent.ShowEntity) hover.value();
-            String oidcName = oidcByUuid.get(show.id());
-            if (oidcName != null) {
+            DisplayEntry entry = entriesByUuid.get(show.id());
+            if (entry != null) {
                 nextContext = show.id();
-                Component targetName = Component.text(oidcName);
-                if (!targetName.equals(show.name())) {
-                    component = component.hoverEvent(HoverEvent.showEntity(show.name(targetName)));
+                if (!entry.formatted().equals(show.name())) {
+                    component = component.hoverEvent(HoverEvent.showEntity(show.name(entry.formatted())));
                 }
+            }
+        }
+
+        List<Component> origChildren = component.children();
+        List<Component> rewrittenChildren = origChildren;
+        boolean childrenChanged = false;
+        if (!origChildren.isEmpty()) {
+            List<Component> newChildren = new ArrayList<>(origChildren.size());
+            for (Component child : origChildren) {
+                Component rewritten = rewrite(child, nextContext, replaceTokens);
+                if (rewritten != child) {
+                    childrenChanged = true;
+                }
+                newChildren.add(rewritten);
+            }
+            if (childrenChanged) {
+                rewrittenChildren = newChildren;
             }
         }
 
         if (component instanceof TextComponent tc) {
             String content = tc.content();
-            String updated = content;
+            Style style = tc.style();
             if (nextContext != null) {
-                String oidcName = oidcByUuid.get(nextContext);
-                String mcName = mcByUuid.get(nextContext);
-                if (oidcName != null && mcName != null && content.equals(mcName)) {
-                    updated = oidcName;
+                DisplayEntry entry = entriesByUuid.get(nextContext);
+                if (entry != null && entry.mcName() != null && content.equals(entry.mcName())) {
+                    if (entry.rawText().equals(content) && entry.formatted().color() == null) {
+                        return childrenChanged ? tc.children(rewrittenChildren) : component;
+                    }
+                    Component replacement = mergeFormatted(entry, style);
+                    if (!rewrittenChildren.isEmpty()) {
+                        replacement = replacement.children(rewrittenChildren);
+                    }
+                    return replacement;
                 }
             }
-            if (updated == content && replaceTokens) {
-                updated = replaceTokens(content);
+            if (replaceTokens) {
+                List<Component> parts = splitTextTokens(content, style);
+                if (parts != null) {
+                    if (!rewrittenChildren.isEmpty()) {
+                        parts.addAll(rewrittenChildren);
+                    }
+                    return Component.empty().style(style).children(parts);
+                }
             }
-            if (!updated.equals(content)) {
-                component = tc.content(updated);
-            }
-        } else if (component instanceof TranslatableComponent tc) {
+            return childrenChanged ? tc.children(rewrittenChildren) : component;
+        }
+
+        if (component instanceof TranslatableComponent tc) {
             List<TranslationArgument> args = tc.arguments();
+            boolean argsChanged = false;
+            List<TranslationArgument> newArgs = args;
             if (!args.isEmpty()) {
-                List<TranslationArgument> newArgs = new ArrayList<>(args.size());
-                boolean changed = false;
+                newArgs = new ArrayList<>(args.size());
                 for (TranslationArgument arg : args) {
                     Object value = arg.value();
                     if (value instanceof Component c) {
                         Component rewritten = rewrite(c, nextContext, replaceTokens);
                         if (rewritten != c) {
-                            changed = true;
+                            argsChanged = true;
                         }
                         newArgs.add(TranslationArgument.component(rewritten));
                     } else if (replaceTokens && value instanceof String s) {
-                        String updated = replaceTokens(s);
-                        if (!updated.equals(s)) {
-                            changed = true;
-                            newArgs.add(TranslationArgument.component(Component.text(updated)));
+                        List<Component> parts = splitTextTokens(s, Style.empty());
+                        if (parts != null) {
+                            argsChanged = true;
+                            Component argComp = parts.size() == 1 ? parts.get(0) : Component.empty().children(parts);
+                            newArgs.add(TranslationArgument.component(argComp));
                         } else {
                             newArgs.add(arg);
                         }
@@ -181,28 +240,12 @@ final class NameRewriter {
                         newArgs.add(arg);
                     }
                 }
-                if (changed) {
-                    component = tc.arguments(newArgs);
-                }
+            }
+            if (argsChanged) {
+                component = tc.arguments(newArgs);
             }
         }
 
-        List<Component> children = component.children();
-        if (!children.isEmpty()) {
-            List<Component> newChildren = new ArrayList<>(children.size());
-            boolean changed = false;
-            for (Component child : children) {
-                Component rewritten = rewrite(child, nextContext, replaceTokens);
-                if (rewritten != child) {
-                    changed = true;
-                }
-                newChildren.add(rewritten);
-            }
-            if (changed) {
-                component = component.children(newChildren);
-            }
-        }
-
-        return component;
+        return childrenChanged ? component.children(rewrittenChildren) : component;
     }
 }
