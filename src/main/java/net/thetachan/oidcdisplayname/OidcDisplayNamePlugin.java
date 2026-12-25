@@ -3,6 +3,7 @@ package net.thetachan.oidcdisplayname;
 import io.papermc.paper.chat.ChatRenderer;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
 import org.bukkit.GameMode;
@@ -19,6 +20,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityPotionEffectEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -51,6 +53,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     private static final Pattern SAFE_IDENTIFIER = Pattern.compile("[A-Za-z0-9_]+");
     private static final long HEALTHCHECK_INTERVAL_TICKS = 100L;
 
+    private final Map<UUID, String> preLoginNames = new ConcurrentHashMap<>();
     private final Map<UUID, String> cachedNames = new ConcurrentHashMap<>();
     private final Map<UUID, UUID> nametagEntities = new ConcurrentHashMap<>();
 
@@ -117,6 +120,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
             removeNametagEntity(playerId);
         }
 
+        preLoginNames.clear();
         cachedNames.clear();
         nametagEntities.clear();
     }
@@ -347,14 +351,52 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
-    public void onJoin(PlayerJoinEvent event) {
-        refreshPlayerAsync(event.getPlayer(), 2L);
+    public void onPreLogin(AsyncPlayerPreLoginEvent event) {
+        UUID playerId = event.getUniqueId();
+        if (event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
+            preLoginNames.remove(playerId);
+            return;
+        }
+        String oidcName = fetchOidcUsername(event.getName());
+        if (oidcName == null) {
+            preLoginNames.remove(playerId);
+            return;
+        }
+        preLoginNames.put(playerId, oidcName);
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onJoin(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        UUID playerId = player.getUniqueId();
+        String oidcName = preLoginNames.remove(playerId);
+        if (oidcName == null) {
+            return;
+        }
+        cachedNames.put(playerId, oidcName);
+        Component nameComponent = Component.text(oidcName);
+        if (event.joinMessage() != null) {
+            event.joinMessage(Component.translatable("multiplayer.player.joined", nameComponent)
+                    .color(NamedTextColor.YELLOW));
+        }
+        player.displayName(nameComponent);
+        player.playerListName(nameComponent);
+        getServer().getScheduler().runTaskLater(this, () -> {
+            if (player.isOnline() && oidcName.equals(cachedNames.get(playerId))) {
+                applyToPlayer(player, oidcName);
+            }
+        }, 2L);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
-        cachedNames.remove(playerId);
+        preLoginNames.remove(playerId);
+        String oidcName = cachedNames.remove(playerId);
+        if (oidcName != null && event.quitMessage() != null) {
+            event.quitMessage(Component.translatable("multiplayer.player.left", Component.text(oidcName))
+                    .color(NamedTextColor.YELLOW));
+        }
         removeNametagEntity(playerId);
         removeFromHideTeam(event.getPlayer());
     }
