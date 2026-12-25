@@ -1,0 +1,452 @@
+package net.thetachan.oidcdisplayname;
+
+import net.kyori.adventure.text.Component;
+import org.bukkit.Bukkit;
+import org.bukkit.Color;
+import org.bukkit.GameMode;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.entity.Display;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
+import org.bukkit.entity.TextDisplay;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityPotionEffectEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerGameModeChangeEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.event.player.PlayerToggleSneakEvent;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.potion.PotionEffectType;
+import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.scoreboard.Scoreboard;
+import org.bukkit.scoreboard.Team;
+import org.bukkit.util.Transformation;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.Map;
+import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
+
+public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener, CommandExecutor {
+
+    private static final Pattern SAFE_IDENTIFIER = Pattern.compile("[A-Za-z0-9_]+");
+    private static final long HEALTHCHECK_INTERVAL_TICKS = 100L;
+
+    private final Map<UUID, String> cachedNames = new ConcurrentHashMap<>();
+    private final Map<UUID, UUID> nametagEntities = new ConcurrentHashMap<>();
+
+    private String dbUrl;
+    private String dbUser;
+    private String dbPassword;
+    private String tableName;
+
+    private boolean nametagEnabled;
+    private float nametagYOffset;
+    private float nametagViewRange;
+    private int nametagBackgroundArgb;
+    private boolean nametagShadowed;
+    private byte nametagSneakOpacity;
+    private String nametagTeamName;
+
+    private BukkitTask healthcheckTask;
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        loadPluginConfig();
+
+        try {
+            Class.forName("org.mariadb.jdbc.Driver");
+        } catch (ClassNotFoundException e) {
+            getLogger().severe("MariaDB JDBC driver not found: " + e.getMessage());
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+
+        getServer().getPluginManager().registerEvents(this, this);
+        if (getCommand("oidcdisplayname") != null) {
+            getCommand("oidcdisplayname").setExecutor(this);
+        }
+
+        healthcheckTask = getServer().getScheduler().runTaskTimer(
+                this,
+                this::verifyNametags,
+                HEALTHCHECK_INTERVAL_TICKS,
+                HEALTHCHECK_INTERVAL_TICKS
+        );
+
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            refreshPlayerAsync(player, 1L);
+        }
+    }
+
+    @Override
+    public void onDisable() {
+        if (healthcheckTask != null) {
+            healthcheckTask.cancel();
+            healthcheckTask = null;
+        }
+
+        for (UUID playerId : cachedNames.keySet()) {
+            Player player = Bukkit.getPlayer(playerId);
+            if (player != null) {
+                removeFromHideTeam(player);
+            }
+            removeNametagEntity(playerId);
+        }
+        for (UUID playerId : nametagEntities.keySet()) {
+            removeNametagEntity(playerId);
+        }
+
+        cachedNames.clear();
+        nametagEntities.clear();
+    }
+
+    private void loadPluginConfig() {
+        reloadConfig();
+        FileConfiguration cfg = getConfig();
+
+        String host = cfg.getString("database.host", "127.0.0.1");
+        int port = cfg.getInt("database.port", 3306);
+        String db = cfg.getString("database.db", "minecraft");
+        this.dbUser = cfg.getString("database.user", "oidcauth-agent");
+        this.dbPassword = cfg.getString("database.password", "");
+        String prefix = cfg.getString("database.prefix", "oidcauth");
+
+        if (!SAFE_IDENTIFIER.matcher(prefix).matches()) {
+            getLogger().warning("Invalid database.prefix '" + prefix + "', falling back to 'oidcauth'.");
+            prefix = "oidcauth";
+        }
+        this.dbUrl = "jdbc:mariadb://" + host + ":" + port + "/" + db;
+        this.tableName = prefix + "_oidcUsers";
+
+        this.nametagEnabled = cfg.getBoolean("nametag.enabled", true);
+        this.nametagYOffset = (float) cfg.getDouble("nametag.y-offset", 0.25);
+        this.nametagViewRange = (float) cfg.getDouble("nametag.view-range", 1.0);
+        this.nametagBackgroundArgb = parseArgb(cfg.getString("nametag.background-argb", "0x40000000"));
+        this.nametagShadowed = cfg.getBoolean("nametag.shadowed", false);
+        int sneakOpacityInt = Math.max(26, Math.min(255, cfg.getInt("nametag.sneak-opacity", 90)));
+        this.nametagSneakOpacity = (byte) sneakOpacityInt;
+        this.nametagTeamName = cfg.getString("nametag.team-name", "oidc_hide_tag");
+        if (this.nametagTeamName.isBlank()) {
+            this.nametagTeamName = "oidc_hide_tag";
+        }
+
+        if (this.dbPassword.isBlank()) {
+            getLogger().warning("database.password is empty; OIDC display name lookups are disabled until configured.");
+        }
+    }
+
+    private int parseArgb(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return 0x40000000;
+        }
+        try {
+            long parsed = Long.decode(raw.trim());
+            return (int) parsed;
+        } catch (NumberFormatException e) {
+            getLogger().warning("Invalid nametag.background-argb '" + raw + "', using 0x40000000.");
+            return 0x40000000;
+        }
+    }
+
+    private String fetchOidcUsername(String mcUsername) {
+        if (dbPassword.isBlank()) {
+            return null;
+        }
+
+        Properties props = new Properties();
+        props.setProperty("user", dbUser);
+        props.setProperty("password", dbPassword);
+        props.setProperty("connectTimeout", "5000");
+        props.setProperty("socketTimeout", "5000");
+
+        String sql = "SELECT oidc_username FROM " + tableName + " WHERE mcUsername = ?";
+        try (Connection conn = DriverManager.getConnection(dbUrl, props);
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, mcUsername);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String value = rs.getString("oidc_username");
+                    return (value == null || value.isBlank()) ? null : value;
+                }
+            }
+        } catch (SQLException e) {
+            getLogger().warning("Failed to query OIDC display name for '" + mcUsername + "': " + e.getMessage());
+        }
+        return null;
+    }
+
+    private void refreshPlayerAsync(Player player, long syncDelayTicks) {
+        UUID playerId = player.getUniqueId();
+        String mcUsername = player.getName();
+
+        getServer().getScheduler().runTaskAsynchronously(this, () -> {
+            String oidcName = fetchOidcUsername(mcUsername);
+            getServer().getScheduler().runTaskLater(this, () -> {
+                Player online = Bukkit.getPlayer(playerId);
+                if (online == null || !online.isOnline()) {
+                    return;
+                }
+                if (oidcName == null) {
+                    cachedNames.remove(playerId);
+                    removeNametagEntity(playerId);
+                    removeFromHideTeam(online);
+                    return;
+                }
+                cachedNames.put(playerId, oidcName);
+                applyToPlayer(online, oidcName);
+            }, syncDelayTicks);
+        });
+    }
+
+    private void applyToPlayer(Player player, String oidcName) {
+        Component nameComponent = Component.text(oidcName);
+        player.displayName(nameComponent);
+        player.playerListName(nameComponent);
+
+        if (!nametagEnabled) {
+            removeNametagEntity(player.getUniqueId());
+            removeFromHideTeam(player);
+            return;
+        }
+
+        addToHideTeam(player);
+        respawnNametag(player, oidcName);
+    }
+
+    private void addToHideTeam(Player player) {
+        Scoreboard scoreboard = Bukkit.getScoreboardManager().getMainScoreboard();
+        Team team = scoreboard.getTeam(nametagTeamName);
+        if (team == null) {
+            team = scoreboard.registerNewTeam(nametagTeamName);
+        }
+        team.setOption(Team.Option.NAME_TAG_VISIBILITY, Team.OptionStatus.NEVER);
+        if (!team.hasEntry(player.getName())) {
+            team.addEntry(player.getName());
+        }
+    }
+
+    private void removeFromHideTeam(Player player) {
+        Team team = Bukkit.getScoreboardManager().getMainScoreboard().getTeam(nametagTeamName);
+        if (team != null && team.hasEntry(player.getName())) {
+            team.removeEntry(player.getName());
+        }
+    }
+
+    private boolean shouldHideNametag(Player player) {
+        return player.isDead()
+                || player.getGameMode() == GameMode.SPECTATOR
+                || player.hasPotionEffect(PotionEffectType.INVISIBILITY);
+    }
+
+    private void respawnNametag(Player player, String oidcName) {
+        UUID playerId = player.getUniqueId();
+        removeNametagEntity(playerId);
+
+        if (!nametagEnabled || !player.isOnline() || shouldHideNametag(player)) {
+            return;
+        }
+
+        TextDisplay display = player.getWorld().spawn(player.getLocation(), TextDisplay.class, td -> {
+            td.text(Component.text(oidcName));
+            td.setBillboard(Display.Billboard.CENTER);
+            td.setAlignment(TextDisplay.TextAlignment.CENTER);
+            td.setSeeThrough(false);
+            td.setShadowed(nametagShadowed);
+            td.setBackgroundColor(Color.fromARGB(nametagBackgroundArgb));
+            td.setViewRange(nametagViewRange);
+            td.setLineWidth(400);
+            td.setPersistent(false);
+            td.setInvulnerable(true);
+            td.setGravity(false);
+            td.setTextOpacity(player.isSneaking() ? nametagSneakOpacity : (byte) -1);
+            td.setTransformation(new Transformation(
+                    new Vector3f(0f, nametagYOffset, 0f),
+                    new Quaternionf(),
+                    new Vector3f(1f, 1f, 1f),
+                    new Quaternionf()
+            ));
+        });
+
+        player.hideEntity(this, display);
+        player.addPassenger(display);
+        nametagEntities.put(playerId, display.getUniqueId());
+    }
+
+    private void removeNametagEntity(UUID playerId) {
+        UUID entityId = nametagEntities.remove(playerId);
+        if (entityId == null) {
+            return;
+        }
+        Entity entity = Bukkit.getEntity(entityId);
+        if (entity != null && entity.isValid()) {
+            entity.remove();
+        }
+    }
+
+    private void verifyNametags() {
+        if (!nametagEnabled) {
+            return;
+        }
+        for (Map.Entry<UUID, String> entry : cachedNames.entrySet()) {
+            Player player = Bukkit.getPlayer(entry.getKey());
+            if (player == null || !player.isOnline()) {
+                removeNametagEntity(entry.getKey());
+                cachedNames.remove(entry.getKey());
+                continue;
+            }
+            if (shouldHideNametag(player)) {
+                removeNametagEntity(entry.getKey());
+                continue;
+            }
+            UUID entityId = nametagEntities.get(entry.getKey());
+            Entity entity = entityId != null ? Bukkit.getEntity(entityId) : null;
+            if (entity == null || !entity.isValid() || !player.getPassengers().contains(entity)) {
+                respawnNametag(player, entry.getValue());
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onJoin(PlayerJoinEvent event) {
+        refreshPlayerAsync(event.getPlayer(), 2L);
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        UUID playerId = event.getPlayer().getUniqueId();
+        cachedNames.remove(playerId);
+        removeNametagEntity(playerId);
+        removeFromHideTeam(event.getPlayer());
+    }
+
+    @EventHandler
+    public void onDeath(PlayerDeathEvent event) {
+        removeNametagEntity(event.getEntity().getUniqueId());
+    }
+
+    @EventHandler
+    public void onRespawn(PlayerRespawnEvent event) {
+        Player player = event.getPlayer();
+        String oidcName = cachedNames.get(player.getUniqueId());
+        if (oidcName == null) {
+            return;
+        }
+        getServer().getScheduler().runTaskLater(this, () -> {
+            if (player.isOnline()) {
+                respawnNametag(player, oidcName);
+            }
+        }, 1L);
+    }
+
+    @EventHandler
+    public void onChangedWorld(PlayerChangedWorldEvent event) {
+        Player player = event.getPlayer();
+        String oidcName = cachedNames.get(player.getUniqueId());
+        if (oidcName != null) {
+            respawnNametag(player, oidcName);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onTeleport(PlayerTeleportEvent event) {
+        Player player = event.getPlayer();
+        String oidcName = cachedNames.get(player.getUniqueId());
+        if (oidcName == null) {
+            return;
+        }
+        if (event.getTo() != null && event.getFrom().getWorld() != event.getTo().getWorld()) {
+            removeNametagEntity(player.getUniqueId());
+        }
+        getServer().getScheduler().runTaskLater(this, () -> {
+            if (!player.isOnline()) {
+                return;
+            }
+            UUID entityId = nametagEntities.get(player.getUniqueId());
+            Entity entity = entityId != null ? Bukkit.getEntity(entityId) : null;
+            if (entity == null || !entity.isValid() || !player.getPassengers().contains(entity)) {
+                respawnNametag(player, oidcName);
+            }
+        }, 1L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onToggleSneak(PlayerToggleSneakEvent event) {
+        UUID entityId = nametagEntities.get(event.getPlayer().getUniqueId());
+        if (entityId == null) {
+            return;
+        }
+        Entity entity = Bukkit.getEntity(entityId);
+        if (entity instanceof TextDisplay td && td.isValid()) {
+            td.setTextOpacity(event.isSneaking() ? nametagSneakOpacity : (byte) -1);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onGameModeChange(PlayerGameModeChangeEvent event) {
+        Player player = event.getPlayer();
+        String oidcName = cachedNames.get(player.getUniqueId());
+        if (oidcName == null) {
+            return;
+        }
+        getServer().getScheduler().runTaskLater(this, () -> {
+            if (player.isOnline()) {
+                respawnNametag(player, oidcName);
+            }
+        }, 1L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPotionEffect(EntityPotionEffectEvent event) {
+        if (!(event.getEntity() instanceof Player player)) {
+            return;
+        }
+        if (event.getModifiedType() != PotionEffectType.INVISIBILITY) {
+            return;
+        }
+        String oidcName = cachedNames.get(player.getUniqueId());
+        if (oidcName == null) {
+            return;
+        }
+        getServer().getScheduler().runTaskLater(this, () -> {
+            if (player.isOnline()) {
+                respawnNametag(player, oidcName);
+            }
+        }, 1L);
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
+            loadPluginConfig();
+            for (UUID playerId : nametagEntities.keySet()) {
+                removeNametagEntity(playerId);
+            }
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                refreshPlayerAsync(player, 1L);
+            }
+            sender.sendMessage(Component.text("OidcDisplayName reloaded."));
+            return true;
+        }
+        sender.sendMessage(Component.text("Usage: /" + label + " reload"));
+        return true;
+    }
+}

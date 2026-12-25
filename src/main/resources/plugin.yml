@@ -1,0 +1,16 @@
+name: OidcDisplayName
+version: ${version}
+main: net.thetachan.oidcdisplayname.OidcDisplayNamePlugin
+api-version: '26.3'
+description: Displays players' OIDC name from oidc-auth MariaDB table in chat, tab list, and overhead nametag.
+libraries:
+  - org.mariadb.jdbc:mariadb-java-client:3.5.11
+commands:
+  oidcdisplayname:
+    description: Reload OidcDisplayName configuration and refresh online players.
+    usage: /oidcdisplayname reload
+    permission: oidcdisplayname.admin
+permissions:
+  oidcdisplayname.admin:
+    description: Allows reloading OidcDisplayName.
+    default: op

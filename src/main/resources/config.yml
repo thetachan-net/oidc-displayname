@@ -1,0 +1,16 @@
+database:
+  host: "127.0.0.1"
+  port: 3306
+  db: "minecraft"
+  user: "oidcauth-agent"
+  password: ""
+  prefix: "oidcauth"
+
+nametag:
+  enabled: true
+  y-offset: 0.25
+  view-range: 1.0
+  background-argb: "0x40000000"
+  shadowed: false
+  sneak-opacity: 90
+  team-name: "oidc_hide_tag"
