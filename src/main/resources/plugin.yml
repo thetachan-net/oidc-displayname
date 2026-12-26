@@ -5,6 +5,7 @@ api-version: '26.3'
 softdepend:
   - BlueMap
   - packetevents
+  - LuckPerms
 description: Displays players' OIDC name from oidc-auth MariaDB table everywhere (chat, tab, nametag, join/quit, death, advancements, system messages, titles, action bar, boss bar, server list, BlueMap).
 libraries:
   - org.mariadb.jdbc:mariadb-java-client:3.5.11

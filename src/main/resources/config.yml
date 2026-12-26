@@ -34,3 +34,12 @@ bureaus:
   - group: "ネットワーク局"
     prefix: "[ネットワーク局] "
     color: "#55FFFF"
+
+color-overrides: []
+#  - group: "重役"
+#    color: "#FFFFFF"
+
+luckperms-group-sync: []
+#  - oidc-group: "重役"
+#    luckperms-group: "executive"
+#    display-name: "重役"

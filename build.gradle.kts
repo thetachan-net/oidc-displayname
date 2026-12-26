@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "net.thetachan"
-version = "1.3.0"
+version = "1.4.0"
 
 repositories {
     mavenCentral()
@@ -15,6 +15,7 @@ repositories {
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.3.build.278-stable")
     compileOnly("de.bluecolored:bluemap-api:2.8.4")
+    compileOnly("net.luckperms:api:5.4")
     compileOnly("com.github.retrooper:packetevents-spigot:2.15.1") {
         exclude(group = "net.kyori")
     }

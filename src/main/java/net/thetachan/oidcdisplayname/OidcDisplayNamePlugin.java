@@ -67,7 +67,8 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     private static final long HEALTHCHECK_INTERVAL_TICKS = 100L;
 
     private record BureauStyle(String group, String prefix, TextColor color) {}
-    private record LookupResult(String oidcName, List<String> groups) {}
+    private record ColorOverride(String group, TextColor color) {}
+    private record LookupResult(String oidcName, List<String> groups, boolean groupsLoaded) {}
 
     private final Map<UUID, LookupResult> preLoginProfiles = new ConcurrentHashMap<>();
     private final NameRewriter rewriter = new NameRewriter();
@@ -88,10 +89,13 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
     private String nametagTeamName;
 
     private volatile List<BureauStyle> bureaus = List.of();
+    private volatile List<ColorOverride> colorOverrides = List.of();
+    private volatile List<LuckPermsHook.GroupSyncRule> groupSyncRules = List.of();
 
     private BukkitTask healthcheckTask;
     private BlueMapHook blueMapHook;
     private PacketEventsHook packetEventsHook;
+    private LuckPermsHook luckPermsHook;
 
     @Override
     public void onEnable() {
@@ -137,10 +141,17 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
             packetEventsHook = new PacketEventsHook(rewriter, getLogger());
             packetEventsHook.register();
         }
+
+        if (getServer().getPluginManager().getPlugin("LuckPerms") != null) {
+            luckPermsHook = new LuckPermsHook(getLogger());
+            luckPermsHook.ensureGroups(groupSyncRules);
+        }
     }
 
     @Override
     public void onDisable() {
+        luckPermsHook = null;
+
         if (packetEventsHook != null) {
             packetEventsHook.unregister();
             packetEventsHook = null;
@@ -218,6 +229,39 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
         this.bureaus = List.copyOf(loadedBureaus);
 
+        List<ColorOverride> loadedColorOverrides = new ArrayList<>();
+        for (Map<?, ?> item : cfg.getMapList("color-overrides")) {
+            Object g = item.get("group");
+            Object c = item.get("color");
+            if (g == null || g.toString().isBlank() || c == null) {
+                continue;
+            }
+            TextColor color = parseTextColor(c.toString());
+            if (color == null) {
+                getLogger().warning("Invalid color-overrides color '" + c + "' for group '" + g + "', skipping.");
+                continue;
+            }
+            loadedColorOverrides.add(new ColorOverride(g.toString().trim(), color));
+        }
+        this.colorOverrides = List.copyOf(loadedColorOverrides);
+
+        List<LuckPermsHook.GroupSyncRule> loadedSyncRules = new ArrayList<>();
+        for (Map<?, ?> item : cfg.getMapList("luckperms-group-sync")) {
+            Object og = item.get("oidc-group");
+            Object lg = item.get("luckperms-group");
+            if (og == null || og.toString().isBlank() || lg == null || lg.toString().isBlank()) {
+                continue;
+            }
+            Object dn = item.get("display-name");
+            String displayName = dn != null ? dn.toString().trim() : "";
+            loadedSyncRules.add(new LuckPermsHook.GroupSyncRule(
+                    og.toString().trim(),
+                    lg.toString().trim(),
+                    displayName
+            ));
+        }
+        this.groupSyncRules = List.copyOf(loadedSyncRules);
+
         if (this.dbPassword.isBlank()) {
             getLogger().warning("database.password is empty; OIDC display name lookups are disabled until configured.");
         }
@@ -269,7 +313,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
                         if (value == null || value.isBlank()) {
                             return null;
                         }
-                        return new LookupResult(value, parseGroups(rs.getString("oidc_groups")));
+                        return new LookupResult(value, parseGroups(rs.getString("oidc_groups")), true);
                     }
                     return null;
                 }
@@ -280,7 +324,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
                     try (ResultSet rs = ps.executeQuery()) {
                         if (rs.next()) {
                             String value = rs.getString("oidc_username");
-                            return (value == null || value.isBlank()) ? null : new LookupResult(value, List.of());
+                            return (value == null || value.isBlank()) ? null : new LookupResult(value, List.of(), false);
                         }
                     }
                 }
@@ -305,19 +349,41 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         return groups;
     }
 
+    static boolean matchesOidcGroup(List<String> playerGroups, String targetGroup) {
+        if (playerGroups == null || playerGroups.isEmpty() || targetGroup == null || targetGroup.isBlank()) {
+            return false;
+        }
+        String target = normalizeGroup(targetGroup);
+        for (String raw : playerGroups) {
+            String norm = normalizeGroup(raw);
+            int slash = norm.lastIndexOf('/');
+            String leaf = slash >= 0 ? norm.substring(slash + 1) : norm;
+            if (norm.equalsIgnoreCase(target) || leaf.equalsIgnoreCase(target)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private BureauStyle matchBureau(List<String> playerGroups) {
         if (playerGroups == null || playerGroups.isEmpty() || bureaus.isEmpty()) {
             return null;
         }
         for (BureauStyle bureau : bureaus) {
-            String target = normalizeGroup(bureau.group());
-            for (String raw : playerGroups) {
-                String norm = normalizeGroup(raw);
-                int slash = norm.lastIndexOf('/');
-                String leaf = slash >= 0 ? norm.substring(slash + 1) : norm;
-                if (norm.equalsIgnoreCase(target) || leaf.equalsIgnoreCase(target)) {
-                    return bureau;
-                }
+            if (matchesOidcGroup(playerGroups, bureau.group())) {
+                return bureau;
+            }
+        }
+        return null;
+    }
+
+    private TextColor matchColorOverride(List<String> playerGroups) {
+        if (playerGroups == null || playerGroups.isEmpty() || colorOverrides.isEmpty()) {
+            return null;
+        }
+        for (ColorOverride override : colorOverrides) {
+            if (matchesOidcGroup(playerGroups, override.group())) {
+                return override.color();
             }
         }
         return null;
@@ -336,14 +402,20 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
 
     private void cacheProfile(UUID playerId, String mcName, LookupResult profile) {
         BureauStyle bureau = matchBureau(profile.groups());
-        if (bureau != null) {
-            String rawText = bureau.prefix() + profile.oidcName();
-            Component formatted = bureau.color() != null
-                    ? Component.text(rawText, bureau.color())
-                    : Component.text(rawText);
-            rewriter.put(playerId, mcName, profile.oidcName(), rawText, formatted);
-        } else {
-            rewriter.put(playerId, mcName, profile.oidcName(), profile.oidcName(), Component.text(profile.oidcName()));
+        TextColor colorOverride = matchColorOverride(profile.groups());
+        String rawText = bureau != null ? (bureau.prefix() + profile.oidcName()) : profile.oidcName();
+        TextColor effectiveColor = colorOverride != null
+                ? colorOverride
+                : (bureau != null ? bureau.color() : null);
+        Component formatted = effectiveColor != null
+                ? Component.text(rawText, effectiveColor)
+                : Component.text(rawText);
+        rewriter.put(playerId, mcName, profile.oidcName(), rawText, formatted);
+    }
+
+    private void syncLuckPermsIfLoaded(UUID playerId, String mcName, LookupResult profile) {
+        if (luckPermsHook != null && profile.groupsLoaded() && !groupSyncRules.isEmpty()) {
+            luckPermsHook.syncUserGroups(playerId, mcName, profile.groups(), groupSyncRules);
         }
     }
 
@@ -365,6 +437,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
                     return;
                 }
                 cacheProfile(playerId, online.getName(), profile);
+                syncLuckPermsIfLoaded(playerId, online.getName(), profile);
                 Component formatted = rewriter.getFormatted(playerId);
                 if (formatted != null) {
                     applyToPlayer(online, formatted);
@@ -525,6 +598,7 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
             return;
         }
         cacheProfile(playerId, player.getName(), profile);
+        syncLuckPermsIfLoaded(playerId, player.getName(), profile);
         Component displayComponent = rewriter.getFormatted(playerId);
         if (displayComponent == null) {
             return;
@@ -682,6 +756,9 @@ public final class OidcDisplayNamePlugin extends JavaPlugin implements Listener,
         }
         if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
             loadPluginConfig();
+            if (luckPermsHook != null) {
+                luckPermsHook.ensureGroups(groupSyncRules);
+            }
             for (UUID playerId : nametagEntities.keySet()) {
                 removeNametagEntity(playerId);
             }
